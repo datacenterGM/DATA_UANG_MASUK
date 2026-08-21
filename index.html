@@ -165,14 +165,28 @@ const VIRT_BUFFER = 12;
 const VIRT_THRESHOLD = 80;
 
 function bulanKeyFromTgl(tgl) {
-  const p = (tgl || '').split('/');
-  if (p.length !== 3) return '';
-  return p[2] + '-' + p[1];
+  // Support "01/07/2026", "1/7/2026", "01-07-2026", "2026-07-01"
+  const s = String(tgl || '').trim();
+  if (!s) return '';
+  let d, m, y;
+  let p = s.split(/[\/\-.]/);
+  if (p.length === 3) {
+    if (p[0].length === 4) { y = p[0]; m = p[1]; d = p[2]; } // YYYY-MM-DD
+    else { d = p[0]; m = p[1]; y = p[2]; } // DD/MM/YYYY
+  } else {
+    return '';
+  }
+  m = String(parseInt(m, 10));
+  y = String(parseInt(y, 10));
+  if (!m || m === 'NaN' || !y || y === 'NaN' || y.length !== 4) return '';
+  if (m.length === 1) m = '0' + m;
+  return y + '-' + m;
 }
 function getBulanName(tgl) {
-  const p = (tgl || '').split('/');
-  if (p.length !== 3) return '';
-  return new Date(+p[2], +p[1] - 1, 1).toLocaleDateString('id-ID', { month: 'long', year: 'numeric' });
+  const bk = bulanKeyFromTgl(tgl);
+  if (!bk) return '';
+  const [y, m] = bk.split('-');
+  return new Date(+y, +m - 1, 1).toLocaleDateString('id-ID', { month: 'long', year: 'numeric' });
 }
 function normRow(r, tipe) {
   const tgl = r['Tanggal Laporan'] || r.TanggalLaporan || '';
@@ -210,17 +224,54 @@ async function clearAllTables() {
   await db.cash.clear();
 }
 
+/** Ambil semua bulanKey unik dari baris data. */
+function collectBulanKeys(rows) {
+  const keys = new Set();
+  (rows || []).forEach(r => {
+    const tgl = r['Tanggal Laporan'] || r.TanggalLaporan || '';
+    const bk = r.bulanKey || bulanKeyFromTgl(tgl);
+    if (bk) keys.add(bk);
+  });
+  return keys;
+}
+
+/**
+ * Upload digabung per bulan (bukan ganti semua).
+ * Hanya bulan yang ada di file baru yang diganti; bulan lain tetap.
+ */
 async function bulkPutDetails(ringkasan, piutang, cash) {
-  await clearAllTables();
-  if (ringkasan && ringkasan.length) {
-    await db.ringkasan.bulkAdd(ringkasan.map(r => normRow(r, r.Tipe)));
-  }
-  if (piutang && piutang.length) {
-    await db.piutang.bulkAdd(piutang.map(r => normRow(r, 'Piutang Tempo')));
-  }
-  if (cash && cash.length) {
-    await db.cash.bulkAdd(cash.map(r => normRow(r, 'Cash Dropping')));
-  }
+  const bulanKeys = new Set([
+    ...collectBulanKeys(ringkasan),
+    ...collectBulanKeys(piutang),
+    ...collectBulanKeys(cash)
+  ]);
+
+  await db.transaction('rw', db.ringkasan, db.piutang, db.cash, async () => {
+    for (const bk of bulanKeys) {
+      await db.ringkasan.where('bulanKey').equals(bk).delete();
+      await db.piutang.where('bulanKey').equals(bk).delete();
+      await db.cash.where('bulanKey').equals(bk).delete();
+      // juga hapus format lama tanpa zero-pad (2026-7)
+      const parts = bk.split('-');
+      if (parts.length === 2 && parts[1].startsWith('0')) {
+        const alt = parts[0] + '-' + String(parseInt(parts[1], 10));
+        if (alt !== bk) {
+          await db.ringkasan.where('bulanKey').equals(alt).delete();
+          await db.piutang.where('bulanKey').equals(alt).delete();
+          await db.cash.where('bulanKey').equals(alt).delete();
+        }
+      }
+    }
+    if (ringkasan && ringkasan.length) {
+      await db.ringkasan.bulkAdd(ringkasan.map(r => normRow(r, r.Tipe)));
+    }
+    if (piutang && piutang.length) {
+      await db.piutang.bulkAdd(piutang.map(r => normRow(r, 'Piutang Tempo')));
+    }
+    if (cash && cash.length) {
+      await db.cash.bulkAdd(cash.map(r => normRow(r, 'Cash Dropping')));
+    }
+  });
 }
 
 async function saveMeta() {
@@ -471,8 +522,13 @@ function processFile(file) {
 }
 
 async function applyParsedData(ringkasan, piutang, cash) {
-  rebuildRekapFromList(ringkasan);
+  // Gabungkan ke DB: hanya bulan di file ini yang diganti; bulan lain tetap.
   await bulkPutDetails(ringkasan, piutang, cash);
+
+  // Bangun ulang rekap dari SEMUA data di database (Juli + Agustus, dst).
+  const allRing = await db.ringkasan.toArray();
+  rebuildRekapFromList(allRing.map(r => normRow(r)));
+
   // keep only summary in memory
   globalData.ringkasan = [];
   globalData.piutang = [];
@@ -624,11 +680,26 @@ async function getFilterBaseRows(tableName, bulanKey, typeFilter) {
     return rows;
   }
 
+  // Ambil semua (atau filter tipe), lalu cocokkan bulanKey secara normalisasi
+  // agar format "2026-7" dan "2026-07" sama-sama ketemu.
   let collection = db[tableName];
-  if (bulanKey) collection = collection.where('bulanKey').equals(bulanKey);
-  if (typeFilter) collection = collection.and(r => (r.Tipe || '') === typeFilter);
+  if (typeFilter) collection = collection.filter(r => (r.Tipe || '') === typeFilter);
 
-  const rawRows = await collection.toArray();
+  let rawRows = await collection.toArray();
+  if (bulanKey) {
+    rawRows = rawRows.filter(r => {
+      const tgl = r.TanggalLaporan || r['Tanggal Laporan'] || '';
+      const bk = bulanKeyFromTgl(tgl) || (r.bulanKey ? bulanKeyFromTgl('01/' + String(r.bulanKey).split('-').reverse().join('/')) : '');
+      // juga coba langsung normalize r.bulanKey "2026-7" → "2026-07"
+      let stored = r.bulanKey || '';
+      if (stored && /^\d{4}-\d{1,2}$/.test(stored)) {
+        const [yy, mm] = stored.split('-');
+        stored = yy + '-' + (mm.length === 1 ? '0' + mm : mm);
+      }
+      return bk === bulanKey || stored === bulanKey;
+    });
+  }
+
   const rows = rawRows.map(r => {
     const d = normRow(r);
     d.__searchText = buildSearchText(d);
@@ -666,20 +737,51 @@ async function applyFilters() {
   filteredData.piutang = filterCachedRows(piu, q);
   filteredData.cash = filterCachedRows(cas, q);
 
+  // Filter rekap tables by selected month (and tipe if set)
+  let rekapH = globalData.rekap_harian || [];
+  let rekapB = globalData.rekap_bulanan || [];
+  let dataB = globalData.data_bulanan || [];
+  if (bulan) {
+    rekapH = rekapH.filter(r => getBulanName(r['Tanggal Laporan']) === bulan);
+    dataB = dataB.filter(r => r.Bulan === bulan);
+    // rekap bulanan (by tipe) rebuilt from filtered daily rows
+    const bMap = new Map();
+    rekapH.forEach(r => {
+      const t = r.Tipe || '';
+      if (!bMap.has(t)) bMap.set(t, { Tipe: t, 'Total Pembayaran': 0, 'Minyak Cash': 0, 'Minyak Transfer': 0, 'Rupa-Rupa Cash': 0, 'Rupa-Rupa Transfer': 0, 'Jumlah Faktur': 0 });
+      const b = bMap.get(t);
+      b['Total Pembayaran'] += Number(r['Total Pembayaran']) || 0;
+      b['Minyak Cash'] += Number(r['Minyak Cash']) || 0;
+      b['Minyak Transfer'] += Number(r['Minyak Transfer']) || 0;
+      b['Rupa-Rupa Cash'] += Number(r['Rupa-Rupa Cash']) || 0;
+      b['Rupa-Rupa Transfer'] += Number(r['Rupa-Rupa Transfer']) || 0;
+      b['Jumlah Faktur'] += Number(r['Jumlah Faktur']) || 0;
+    });
+    rekapB = Array.from(bMap.values());
+  }
+  if (tipe) {
+    rekapH = rekapH.filter(r => r.Tipe === tipe);
+    rekapB = rekapB.filter(r => r.Tipe === tipe);
+  }
+  filteredData.rekap_harian = rekapH;
+  filteredData.rekap_bulanan = rekapB;
+  filteredData.data_bulanan = dataB;
+
   document.getElementById('resultCount').textContent = filteredData.ringkasan.length + ' faktur';
+  renderCards();
   renderTables();
 }
 
 function bulanKeyFromMonthName(nama) {
   if (!nama) return '';
-  const parts = String(nama).trim().split(/\s+/);
+  const parts = String(nama).trim().toLowerCase().split(/\s+/);
   if (parts.length < 2) return '';
   const bulanMap = {
     januari:'01', februari:'02', maret:'03', april:'04', mei:'05', juni:'06',
     juli:'07', agustus:'08', september:'09', oktober:'10', november:'11', desember:'12'
   };
-  const mm = bulanMap[parts[0].toLowerCase()];
-  const yy = parts[1];
+  const mm = bulanMap[parts[0]];
+  const yy = parts[parts.length - 1]; // tahun di bagian akhir
   return mm && /^\d{4}$/.test(yy) ? yy + '-' + mm : '';
 }
 
@@ -693,9 +795,10 @@ function renderResults() {
 }
 
 function renderCards() {
-  const d = globalData;
-  const rp = (d.rekap_bulanan || []).find(x => x.Tipe === 'Piutang Tempo') || {};
-  const rc = (d.rekap_bulanan || []).find(x => x.Tipe === 'Cash Dropping') || {};
+  // Pakai data terfilter jika filter bulan/tipe aktif; fallback ke global
+  const rekapB = (filteredData.rekap_bulanan != null) ? filteredData.rekap_bulanan : (globalData.rekap_bulanan || []);
+  const rp = (rekapB || []).find(x => x.Tipe === 'Piutang Tempo') || {};
+  const rc = (rekapB || []).find(x => x.Tipe === 'Cash Dropping') || {};
   const grand = (rp['Total Pembayaran'] || 0) + (rc['Total Pembayaran'] || 0);
   const totalFaktur = (rp['Jumlah Faktur'] || 0) + (rc['Jumlah Faktur'] || 0);
   document.getElementById('metrics').innerHTML = `
@@ -718,7 +821,9 @@ function renderCards() {
 }
 
 function getPeriode() {
-  const days = (globalData.rekap_harian || []).map(r => r['Tanggal Laporan']).filter(Boolean);
+  // Pakai rekap harian terfilter agar periode ikut berubah saat filter bulan
+  const days = ((filteredData.rekap_harian != null) ? filteredData.rekap_harian : (globalData.rekap_harian || []))
+    .map(r => r['Tanggal Laporan']).filter(Boolean);
   if (!days.length) return '-';
   const sorted = [...days].sort();
   return sorted[0] + ' s/d ' + sorted[sorted.length - 1];
@@ -729,12 +834,16 @@ const virtState = {};
 
 function renderTables() {
   const d = filteredData, g = globalData;
-  renderTable('table-bulanan', g.rekap_bulanan || [], ['Tipe','Total Pembayaran','Minyak Cash','Minyak Transfer','Rupa-Rupa Cash','Rupa-Rupa Transfer','Jumlah Faktur'], true, false);
-  renderTable('table-harian', g.rekap_harian || [], ['Tanggal Laporan','Tipe','Total Pembayaran','Minyak Cash','Minyak Transfer','Rupa-Rupa Cash','Rupa-Rupa Transfer','Jumlah Faktur'], true, false);
-  renderTable('table-data-bulanan', g.data_bulanan || [], ['Bulan','Periode','Jumlah Hari','Total Piutang','Total Cash','Total Uang Masuk','Jumlah Faktur'], true, false);
-  renderTable('table-faktur', d.ringkasan, ['Tanggal Laporan','Tipe','No Faktur','Nama Toko','Alamat','Sales/Dropping','Tagihan/Nominal','Total Pembayaran','Keterangan'], false, true);
-  renderTable('table-piutang', d.piutang, ['Tanggal Laporan','Sheet','Sales','No Faktur','Nama Toko','Alamat','Tagihan','Total Pembayaran','Keterangan'], false, true);
-  renderTable('table-cash', d.cash, ['Tanggal Laporan','Sheet','Dropping/Sales','No Faktur','Nama Toko','Alamat','Nominal Faktur','Total Pembayaran','Keterangan'], false, true);
+  // Pakai data terfilter jika ada; fallback ke global
+  const rekapB = d.rekap_bulanan != null ? d.rekap_bulanan : (g.rekap_bulanan || []);
+  const rekapH = d.rekap_harian != null ? d.rekap_harian : (g.rekap_harian || []);
+  const dataB = d.data_bulanan != null ? d.data_bulanan : (g.data_bulanan || []);
+  renderTable('table-bulanan', rekapB, ['Tipe','Total Pembayaran','Minyak Cash','Minyak Transfer','Rupa-Rupa Cash','Rupa-Rupa Transfer','Jumlah Faktur'], true, false);
+  renderTable('table-harian', rekapH, ['Tanggal Laporan','Tipe','Total Pembayaran','Minyak Cash','Minyak Transfer','Rupa-Rupa Cash','Rupa-Rupa Transfer','Jumlah Faktur'], true, false);
+  renderTable('table-data-bulanan', dataB, ['Bulan','Periode','Jumlah Hari','Total Piutang','Total Cash','Total Uang Masuk','Jumlah Faktur'], true, false);
+  renderTable('table-faktur', d.ringkasan || [], ['Tanggal Laporan','Tipe','No Faktur','Nama Toko','Alamat','Sales/Dropping','Tagihan/Nominal','Total Pembayaran','Keterangan'], false, true);
+  renderTable('table-piutang', d.piutang || [], ['Tanggal Laporan','Sheet','Sales','No Faktur','Nama Toko','Alamat','Tagihan','Total Pembayaran','Keterangan'], false, true);
+  renderTable('table-cash', d.cash || [], ['Tanggal Laporan','Sheet','Dropping/Sales','No Faktur','Nama Toko','Alamat','Nominal Faktur','Total Pembayaran','Keterangan'], false, true);
 }
 
 function cellHtml(col, val, isNumRight) {
@@ -940,13 +1049,66 @@ async function saveActiveTabExcel() {
   toggleMenu();
   const tabId = getActiveTabId();
   if (!tabId) { alert('Tidak ada tab aktif.'); return; }
+
+  // Bersihkan baris agar kolom Excel rapi (tanpa field internal / duplikat)
+  const cleanRingkasan = (arr) => (arr || []).map(r => ({
+    'Tanggal Laporan': r['Tanggal Laporan'] || r.TanggalLaporan || '',
+    Tipe: r.Tipe || '',
+    'No Faktur': r['No Faktur'] || r.NoFaktur || '',
+    'Nama Toko': r['Nama Toko'] || r.NamaToko || '',
+    Alamat: r.Alamat || '',
+    'Sales/Dropping': r['Sales/Dropping'] || r['Dropping/Sales'] || r.Sales || '',
+    'Tagihan/Nominal': Number(r['Tagihan/Nominal'] || r.Tagihan || r['Nominal Faktur'] || 0),
+    'Minyak Cash': Number(r['Minyak Cash'] || 0),
+    'Minyak Transfer': Number(r['Minyak Transfer'] || 0),
+    'Rupa-Rupa Cash': Number(r['Rupa-Rupa Cash'] || 0),
+    'Rupa-Rupa Transfer': Number(r['Rupa-Rupa Transfer'] || 0),
+    'Total Pembayaran': Number(r['Total Pembayaran'] || 0),
+    Keterangan: r.Keterangan || ''
+  }));
+  const cleanPiutang = (arr) => (arr || []).map(r => ({
+    'Tanggal Laporan': r['Tanggal Laporan'] || r.TanggalLaporan || '',
+    Sheet: r.Sheet || '',
+    Sales: r.Sales || r['Sales/Dropping'] || '',
+    'No Faktur': r['No Faktur'] || r.NoFaktur || '',
+    'Nama Toko': r['Nama Toko'] || r.NamaToko || '',
+    Alamat: r.Alamat || '',
+    Tagihan: Number(r.Tagihan || r['Tagihan/Nominal'] || 0),
+    'Minyak Cash': Number(r['Minyak Cash'] || 0),
+    'Minyak Transfer': Number(r['Minyak Transfer'] || 0),
+    'Rupa-Rupa Cash': Number(r['Rupa-Rupa Cash'] || 0),
+    'Rupa-Rupa Transfer': Number(r['Rupa-Rupa Transfer'] || 0),
+    'Total Pembayaran': Number(r['Total Pembayaran'] || 0),
+    Keterangan: r.Keterangan || ''
+  }));
+  const cleanCash = (arr) => (arr || []).map(r => ({
+    'Tanggal Laporan': r['Tanggal Laporan'] || r.TanggalLaporan || '',
+    Sheet: r.Sheet || '',
+    'Dropping/Sales': r['Dropping/Sales'] || r['Sales/Dropping'] || r.Sales || '',
+    'No Faktur': r['No Faktur'] || r.NoFaktur || '',
+    'Nama Toko': r['Nama Toko'] || r.NamaToko || '',
+    Alamat: r.Alamat || '',
+    'Nominal Faktur': Number(r['Nominal Faktur'] || r.Tagihan || r['Tagihan/Nominal'] || 0),
+    'Minyak Cash': Number(r['Minyak Cash'] || 0),
+    'Minyak Transfer': Number(r['Minyak Transfer'] || 0),
+    'Rupa-Rupa Cash': Number(r['Rupa-Rupa Cash'] || 0),
+    'Rupa-Rupa Transfer': Number(r['Rupa-Rupa Transfer'] || 0),
+    'Total Pembayaran': Number(r['Total Pembayaran'] || 0),
+    Keterangan: r.Keterangan || ''
+  }));
+
+  // Pakai data terfilter untuk rekap agar sesuai filter bulan/tipe yang aktif
+  const rekapB = (filteredData.rekap_bulanan != null) ? filteredData.rekap_bulanan : (globalData.rekap_bulanan || []);
+  const rekapH = (filteredData.rekap_harian != null) ? filteredData.rekap_harian : (globalData.rekap_harian || []);
+  const dataB = (filteredData.data_bulanan != null) ? filteredData.data_bulanan : (globalData.data_bulanan || []);
+
   const map = {
-    'rekap-bulanan': { data: globalData.rekap_bulanan, name: 'Rekap_Bulanan', filename: 'Rekap_Bulanan.xlsx' },
-    'rekap-harian': { data: globalData.rekap_harian, name: 'Rekap_Harian', filename: 'Rekap_Harian.xlsx' },
-    'data-bulanan': { data: globalData.data_bulanan, name: 'Data_Bulanan', filename: 'Data_Bulanan.xlsx' },
-    'ringkasan-faktur': { data: filteredData.ringkasan, name: 'Ringkasan_per_Faktur', filename: 'Ringkasan_per_Faktur.xlsx' },
-    'detail-piutang': { data: filteredData.piutang, name: 'Detail_Piutang', filename: 'Detail_Piutang.xlsx' },
-    'detail-cash': { data: filteredData.cash, name: 'Detail_Cash', filename: 'Detail_Cash.xlsx' }
+    'rekap-bulanan': { data: rekapB, name: 'Rekap_Bulanan', filename: 'Rekap_Bulanan.xlsx' },
+    'rekap-harian': { data: rekapH, name: 'Rekap_Harian', filename: 'Rekap_Harian.xlsx' },
+    'data-bulanan': { data: dataB, name: 'Data_Bulanan', filename: 'Data_Bulanan.xlsx' },
+    'ringkasan-faktur': { data: cleanRingkasan(filteredData.ringkasan), name: 'Ringkasan_per_Faktur', filename: 'Ringkasan_per_Faktur.xlsx' },
+    'detail-piutang': { data: cleanPiutang(filteredData.piutang), name: 'Detail_Piutang', filename: 'Detail_Piutang.xlsx' },
+    'detail-cash': { data: cleanCash(filteredData.cash), name: 'Detail_Cash', filename: 'Detail_Cash.xlsx' }
   };
   const entry = map[tabId];
   if (!entry || !entry.data || !entry.data.length) {
