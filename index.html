@@ -375,6 +375,45 @@ dropzone.addEventListener('drop', (e) => {
   if (e.dataTransfer.files.length > 0) processFile(e.dataTransfer.files[0]);
 });
 
+/* ========== Deteksi kolom dinamis ========== */
+// Posisi kolom default (sama seperti index hardcoded sebelumnya). Dipakai sebagai
+// fallback kalau header tidak terbaca/berubah format, supaya parsing tetap jalan.
+const DEFAULT_COLS = {
+  sales: 2, noFaktur: 3, namaToko: 4, alamat: 5, tglFaktur: 6,
+  amount: 8, minyakCash: 9, minyakTransfer: 10, rupaCash: 11, rupaTransfer: 12, keterangan: 13
+};
+// Baca 2 baris header di bawah baris judul section (mis. "PIUTANG TEMPO"),
+// gabungkan teks per-kolom (header Excel sering 2 baris: kategori + sub-kolom),
+// lalu cocokkan dengan pola nama kolom yang dikenal. Kalau tidak ketemu,
+// pakai posisi default supaya tetap robust terhadap file lama.
+function detectColumns(json, sectionStart, defaults) {
+  const row1 = json[sectionStart + 1] || [];
+  const row2 = json[sectionStart + 2] || [];
+  const width = Math.max(row1.length, row2.length, 14);
+  const combined = [];
+  for (let c = 0; c < width; c++) {
+    combined[c] = ((row1[c] != null ? String(row1[c]) : '') + ' ' + (row2[c] != null ? String(row2[c]) : '')).toUpperCase();
+  }
+  const findIdx = (re) => {
+    for (let c = 0; c < combined.length; c++) if (re.test(combined[c])) return c;
+    return -1;
+  };
+  const pick = (re, fallback) => { const idx = findIdx(re); return idx === -1 ? fallback : idx; };
+  return {
+    sales: pick(/SALES|DROPPING/, defaults.sales),
+    noFaktur: pick(/NO\.?\s*FAKTUR/, defaults.noFaktur),
+    namaToko: pick(/NAMA\s*TOKO/, defaults.namaToko),
+    alamat: pick(/\bALAMAT\b/, defaults.alamat),
+    tglFaktur: pick(/TGL\.?\s*FAKTUR|TANGGAL\s*FAKTUR/, defaults.tglFaktur),
+    amount: pick(/TAGIHAN|NOMINAL\s*FAKTUR/, defaults.amount),
+    minyakCash: pick(/MINYAK.*CASH/, defaults.minyakCash),
+    minyakTransfer: pick(/MINYAK.*TRANSFER/, defaults.minyakTransfer),
+    rupaCash: pick(/RUPA.*CASH/, defaults.rupaCash),
+    rupaTransfer: pick(/RUPA.*TRANSFER/, defaults.rupaTransfer),
+    keterangan: pick(/KETERANGAN/, defaults.keterangan)
+  };
+}
+
 /* ========== Web Worker parsing ========== */
 function createParseWorker() {
   const workerCode = `
@@ -387,6 +426,31 @@ function createParseWorker() {
         const hariRegex = /(SENIN|SELASA|RABU|KAMIS|JUMAT|SABTU|MINGGU)\\s+(\\d{2}\\/\\d{2}\\/\\d{4})/i;
         const tglRegex = /(\\d{2}\\/\\d{2}\\/\\d{4})/;
         const toN = v => { if (v === null || v === undefined) return 0; const n = parseFloat(v); return isNaN(n) ? 0 : n; };
+        const DEFAULT_COLS = { sales:2, noFaktur:3, namaToko:4, alamat:5, tglFaktur:6, amount:8, minyakCash:9, minyakTransfer:10, rupaCash:11, rupaTransfer:12, keterangan:13 };
+        function detectColumns(json, sectionStart, defaults) {
+          const row1 = json[sectionStart + 1] || [];
+          const row2 = json[sectionStart + 2] || [];
+          const width = Math.max(row1.length, row2.length, 14);
+          const combined = [];
+          for (let c = 0; c < width; c++) {
+            combined[c] = ((row1[c] != null ? String(row1[c]) : '') + ' ' + (row2[c] != null ? String(row2[c]) : '')).toUpperCase();
+          }
+          const findIdx = (re) => { for (let c = 0; c < combined.length; c++) if (re.test(combined[c])) return c; return -1; };
+          const pick = (re, fallback) => { const idx = findIdx(re); return idx === -1 ? fallback : idx; };
+          return {
+            sales: pick(/SALES|DROPPING/, defaults.sales),
+            noFaktur: pick(/NO\\.?\\s*FAKTUR/, defaults.noFaktur),
+            namaToko: pick(/NAMA\\s*TOKO/, defaults.namaToko),
+            alamat: pick(/\\bALAMAT\\b/, defaults.alamat),
+            tglFaktur: pick(/TGL\\.?\\s*FAKTUR|TANGGAL\\s*FAKTUR/, defaults.tglFaktur),
+            amount: pick(/TAGIHAN|NOMINAL\\s*FAKTUR/, defaults.amount),
+            minyakCash: pick(/MINYAK.*CASH/, defaults.minyakCash),
+            minyakTransfer: pick(/MINYAK.*TRANSFER/, defaults.minyakTransfer),
+            rupaCash: pick(/RUPA.*CASH/, defaults.rupaCash),
+            rupaTransfer: pick(/RUPA.*TRANSFER/, defaults.rupaTransfer),
+            keterangan: pick(/KETERANGAN/, defaults.keterangan)
+          };
+        }
 
         workbook.SheetNames.forEach(sheetName => {
           if (sheetName === 'Sheet2') return;
@@ -414,38 +478,40 @@ function createParseWorker() {
           }
 
           if (piutangStart >= 0) {
+            const col = detectColumns(json, piutangStart, DEFAULT_COLS);
             for (let i = piutangStart + 3; i < json.length; i++) {
               const row = json[i];
               const rt = row.map(v => v !== null ? String(v) : '').join(' ').toUpperCase();
               if (rt.includes('CASH DROPPING') || rt.includes('UANG MASUK DARI PIUTANG')) break;
-              const nf = row[3];
+              const nf = row[col.noFaktur];
               if (!nf || String(nf).trim() === '' || String(nf).trim().toUpperCase() === 'TOTAL') continue;
               if (String(row[1]).toUpperCase() === 'TOTAL') continue;
               allPiutang.push({
-                'Tanggal Laporan': tglStr, 'Sheet': sheetName, 'Sales': row[2], 'No Faktur': String(nf).trim(),
-                'Nama Toko': row[4], 'Alamat': row[5], 'Tgl Faktur': row[6],
-                'Tagihan': toN(row[8]), 'Minyak Cash': toN(row[9]), 'Minyak Transfer': toN(row[10]),
-                'Rupa-Rupa Cash': toN(row[11]), 'Rupa-Rupa Transfer': toN(row[12]),
-                'Total Pembayaran': toN(row[9])+toN(row[10])+toN(row[11])+toN(row[12]),
-                'Keterangan': row[13]
+                'Tanggal Laporan': tglStr, 'Sheet': sheetName, 'Sales': row[col.sales], 'No Faktur': String(nf).trim(),
+                'Nama Toko': row[col.namaToko], 'Alamat': row[col.alamat], 'Tgl Faktur': row[col.tglFaktur],
+                'Tagihan': toN(row[col.amount]), 'Minyak Cash': toN(row[col.minyakCash]), 'Minyak Transfer': toN(row[col.minyakTransfer]),
+                'Rupa-Rupa Cash': toN(row[col.rupaCash]), 'Rupa-Rupa Transfer': toN(row[col.rupaTransfer]),
+                'Total Pembayaran': toN(row[col.minyakCash])+toN(row[col.minyakTransfer])+toN(row[col.rupaCash])+toN(row[col.rupaTransfer]),
+                'Keterangan': row[col.keterangan]
               });
             }
           }
           if (cashStart >= 0) {
+            const col = detectColumns(json, cashStart, DEFAULT_COLS);
             for (let i = cashStart + 3; i < json.length; i++) {
               const row = json[i];
               const rt = row.map(v => v !== null ? String(v) : '').join(' ').toUpperCase();
               if (rt.includes('UANG MASUK CASH') || rt.includes('TOTAL UANG MASUK')) break;
-              const nf = row[3];
+              const nf = row[col.noFaktur];
               if (!nf || String(nf).trim() === '' || String(nf).trim().toUpperCase() === 'TOTAL') continue;
               if (String(row[1]).toUpperCase() === 'TOTAL') continue;
               allCash.push({
-                'Tanggal Laporan': tglStr, 'Sheet': sheetName, 'Dropping/Sales': row[2], 'No Faktur': String(nf).trim(),
-                'Nama Toko': row[4], 'Alamat': row[5], 'Tgl Faktur': row[6],
-                'Nominal Faktur': toN(row[8]), 'Minyak Cash': toN(row[9]), 'Minyak Transfer': toN(row[10]),
-                'Rupa-Rupa Cash': toN(row[11]), 'Rupa-Rupa Transfer': toN(row[12]),
-                'Total Pembayaran': toN(row[9])+toN(row[10])+toN(row[11])+toN(row[12]),
-                'Keterangan': row[13]
+                'Tanggal Laporan': tglStr, 'Sheet': sheetName, 'Dropping/Sales': row[col.sales], 'No Faktur': String(nf).trim(),
+                'Nama Toko': row[col.namaToko], 'Alamat': row[col.alamat], 'Tgl Faktur': row[col.tglFaktur],
+                'Nominal Faktur': toN(row[col.amount]), 'Minyak Cash': toN(row[col.minyakCash]), 'Minyak Transfer': toN(row[col.minyakTransfer]),
+                'Rupa-Rupa Cash': toN(row[col.rupaCash]), 'Rupa-Rupa Transfer': toN(row[col.rupaTransfer]),
+                'Total Pembayaran': toN(row[col.minyakCash])+toN(row[col.minyakTransfer])+toN(row[col.rupaCash])+toN(row[col.rupaTransfer]),
+                'Keterangan': row[col.keterangan]
               });
             }
           }
@@ -482,6 +548,19 @@ function createParseWorker() {
   return new Worker(URL.createObjectURL(blob));
 }
 
+// Reset tampilan area upload tanpa reload halaman penuh, supaya data yang
+// sudah tampil di tab lain (rekap, filter aktif, dsb) tidak ikut hilang.
+function resetUploadUI() {
+  document.getElementById('loading-section').classList.add('hidden');
+  document.getElementById('upload-section').classList.remove('hidden');
+  document.getElementById('filename').textContent = '';
+  if (fileInput) fileInput.value = '';
+}
+function showParseError(msg) {
+  console.error('Gagal memproses file Excel:', msg);
+  alert('Gagal memproses file Excel:\n' + msg + '\n\nPeriksa kembali format file, lalu coba unggah ulang.');
+  resetUploadUI();
+}
 function processFile(file) {
   document.getElementById('filename').textContent = file.name;
   document.getElementById('upload-section').classList.add('hidden');
@@ -494,16 +573,18 @@ function processFile(file) {
         worker.terminate();
         const msg = ev.data;
         if (!msg.ok) {
-          alert('Error: ' + msg.error);
-          location.reload();
+          showParseError(msg.error);
           return;
         }
-        await applyParsedData(msg.ringkasan, msg.piutang, msg.cash);
+        try {
+          await applyParsedData(msg.ringkasan, msg.piutang, msg.cash);
+        } catch (err) {
+          showParseError(err.message || String(err));
+        }
       };
       worker.onerror = (err) => {
         worker.terminate();
-        alert('Worker error: ' + err.message);
-        location.reload();
+        showParseError(err.message || 'Worker gagal dijalankan.');
       };
       worker.postMessage(e.target.result, [e.target.result]);
     } catch (err) {
@@ -513,11 +594,11 @@ function processFile(file) {
         const workbook = XLSX.read(data, { type: 'array' });
         await parseWorkbookMain(workbook);
       } catch (err2) {
-        alert('Error: ' + err2.message);
-        location.reload();
+        showParseError(err2.message || String(err2));
       }
     }
   };
+  reader.onerror = () => showParseError('Gagal membaca file dari perangkat.');
   reader.readAsArrayBuffer(file);
 }
 
@@ -574,38 +655,40 @@ async function parseWorkbookMain(workbook) {
       if (rt.includes('CASH DROPPING') && cashStart === -1) cashStart = i;
     }
     if (piutangStart >= 0) {
+      const col = detectColumns(json, piutangStart, DEFAULT_COLS);
       for (let i = piutangStart + 3; i < json.length; i++) {
         const row = json[i];
         const rt = row.map(v => v !== null ? String(v) : '').join(' ').toUpperCase();
         if (rt.includes('CASH DROPPING') || rt.includes('UANG MASUK DARI PIUTANG')) break;
-        const nf = row[3];
+        const nf = row[col.noFaktur];
         if (!nf || String(nf).trim() === '' || String(nf).trim().toUpperCase() === 'TOTAL') continue;
         if (String(row[1]).toUpperCase() === 'TOTAL') continue;
         allPiutang.push({
-          'Tanggal Laporan': tglStr, 'Sheet': sheetName, 'Sales': row[2], 'No Faktur': String(nf).trim(),
-          'Nama Toko': row[4], 'Alamat': row[5], 'Tgl Faktur': row[6],
-          'Tagihan': toN(row[8]), 'Minyak Cash': toN(row[9]), 'Minyak Transfer': toN(row[10]),
-          'Rupa-Rupa Cash': toN(row[11]), 'Rupa-Rupa Transfer': toN(row[12]),
-          'Total Pembayaran': toN(row[9])+toN(row[10])+toN(row[11])+toN(row[12]),
-          'Keterangan': row[13]
+          'Tanggal Laporan': tglStr, 'Sheet': sheetName, 'Sales': row[col.sales], 'No Faktur': String(nf).trim(),
+          'Nama Toko': row[col.namaToko], 'Alamat': row[col.alamat], 'Tgl Faktur': row[col.tglFaktur],
+          'Tagihan': toN(row[col.amount]), 'Minyak Cash': toN(row[col.minyakCash]), 'Minyak Transfer': toN(row[col.minyakTransfer]),
+          'Rupa-Rupa Cash': toN(row[col.rupaCash]), 'Rupa-Rupa Transfer': toN(row[col.rupaTransfer]),
+          'Total Pembayaran': toN(row[col.minyakCash])+toN(row[col.minyakTransfer])+toN(row[col.rupaCash])+toN(row[col.rupaTransfer]),
+          'Keterangan': row[col.keterangan]
         });
       }
     }
     if (cashStart >= 0) {
+      const col = detectColumns(json, cashStart, DEFAULT_COLS);
       for (let i = cashStart + 3; i < json.length; i++) {
         const row = json[i];
         const rt = row.map(v => v !== null ? String(v) : '').join(' ').toUpperCase();
         if (rt.includes('UANG MASUK CASH') || rt.includes('TOTAL UANG MASUK')) break;
-        const nf = row[3];
+        const nf = row[col.noFaktur];
         if (!nf || String(nf).trim() === '' || String(nf).trim().toUpperCase() === 'TOTAL') continue;
         if (String(row[1]).toUpperCase() === 'TOTAL') continue;
         allCash.push({
-          'Tanggal Laporan': tglStr, 'Sheet': sheetName, 'Dropping/Sales': row[2], 'No Faktur': String(nf).trim(),
-          'Nama Toko': row[4], 'Alamat': row[5], 'Tgl Faktur': row[6],
-          'Nominal Faktur': toN(row[8]), 'Minyak Cash': toN(row[9]), 'Minyak Transfer': toN(row[10]),
-          'Rupa-Rupa Cash': toN(row[11]), 'Rupa-Rupa Transfer': toN(row[12]),
-          'Total Pembayaran': toN(row[9])+toN(row[10])+toN(row[11])+toN(row[12]),
-          'Keterangan': row[13]
+          'Tanggal Laporan': tglStr, 'Sheet': sheetName, 'Dropping/Sales': row[col.sales], 'No Faktur': String(nf).trim(),
+          'Nama Toko': row[col.namaToko], 'Alamat': row[col.alamat], 'Tgl Faktur': row[col.tglFaktur],
+          'Nominal Faktur': toN(row[col.amount]), 'Minyak Cash': toN(row[col.minyakCash]), 'Minyak Transfer': toN(row[col.minyakTransfer]),
+          'Rupa-Rupa Cash': toN(row[col.rupaCash]), 'Rupa-Rupa Transfer': toN(row[col.rupaTransfer]),
+          'Total Pembayaran': toN(row[col.minyakCash])+toN(row[col.minyakTransfer])+toN(row[col.rupaCash])+toN(row[col.rupaTransfer]),
+          'Keterangan': row[col.keterangan]
         });
       }
     }
@@ -680,24 +763,47 @@ async function getFilterBaseRows(tableName, bulanKey, typeFilter) {
     return rows;
   }
 
-  // Ambil semua (atau filter tipe), lalu cocokkan bulanKey secara normalisasi
-  // agar format "2026-7" dan "2026-07" sama-sama ketemu.
-  let collection = db[tableName];
-  if (typeFilter) collection = collection.filter(r => (r.Tipe || '') === typeFilter);
-
-  let rawRows = await collection.toArray();
+  // Query lewat index Dexie sebisa mungkin, alih-alih menarik seluruh tabel ke
+  // memori lalu memfilternya di JS.
+  //
+  // bulanKey dipilih sebagai index utama (kalau ada) karena biasanya paling
+  // menyempitkan jumlah baris (~1 bulan data), lalu Tipe di-chain via .and()
+  // di atas hasil yang sudah disempitkan tsb — bukan .where() kedua, karena
+  // Collection hasil where() pertama tidak punya method .where() lagi kecuali
+  // pakai compound index.
+  //
+  // Kita tetap query 2 varian format bulanKey ("2026-07" & "2026-7") lewat
+  // .anyOf() karena data lama (sebelum normRow() selalu zero-pad bulanKey)
+  // bisa saja masih tersimpan dengan format non-padded — lihat juga logika
+  // hapus dua varian ini di bulkPutDetails().
+  let rawRows;
   if (bulanKey) {
-    rawRows = rawRows.filter(r => {
-      const tgl = r.TanggalLaporan || r['Tanggal Laporan'] || '';
-      const bk = bulanKeyFromTgl(tgl) || (r.bulanKey ? bulanKeyFromTgl('01/' + String(r.bulanKey).split('-').reverse().join('/')) : '');
-      // juga coba langsung normalize r.bulanKey "2026-7" → "2026-07"
-      let stored = r.bulanKey || '';
-      if (stored && /^\d{4}-\d{1,2}$/.test(stored)) {
-        const [yy, mm] = stored.split('-');
-        stored = yy + '-' + (mm.length === 1 ? '0' + mm : mm);
-      }
-      return bk === bulanKey || stored === bulanKey;
-    });
+    const parts = bulanKey.split('-');
+    const altBulanKey = (parts.length === 2 && parts[1].startsWith('0') && parts[1] !== '0')
+      ? parts[0] + '-' + String(parseInt(parts[1], 10))
+      : null;
+    const bulanKeyCandidates = altBulanKey ? [bulanKey, altBulanKey] : [bulanKey];
+    let collection = db[tableName].where('bulanKey').anyOf(bulanKeyCandidates);
+    if (typeFilter) collection = collection.and(r => (r.Tipe || '') === typeFilter);
+    rawRows = await collection.toArray();
+
+    // Jaring pengaman: baris sangat lama yang field bulanKey-nya kosong/null
+    // (ditulis sebelum field ini ada) tidak akan ketemu index di atas karena
+    // IndexedDB tidak mengindeks nilai undefined. Baris seperti ini jarang,
+    // jadi kita cek lewat TanggalLaporan hanya untuk kandidat yang bulanKey-nya
+    // kosong — jauh lebih murah daripada scan seluruh tabel.
+    const missingBulanKeyCollection = typeFilter
+      ? db[tableName].where('Tipe').equals(typeFilter).and(r => !r.bulanKey)
+      : db[tableName].filter(r => !r.bulanKey);
+    const strays = await missingBulanKeyCollection.toArray();
+    if (strays.length) {
+      const matched = strays.filter(r => bulanKeyFromTgl(r.TanggalLaporan || r['Tanggal Laporan'] || '') === bulanKey);
+      if (matched.length) rawRows = rawRows.concat(matched);
+    }
+  } else if (typeFilter) {
+    rawRows = await db[tableName].where('Tipe').equals(typeFilter).toArray();
+  } else {
+    rawRows = await db[tableName].toArray();
   }
 
   const rows = rawRows.map(r => {
