@@ -18,6 +18,7 @@
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/dexie@3.2.4/dist/dexie.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <style>
 :root{--primary:#2563eb;--primary-light:#eff6ff;--primary-dark:#1d4ed8;--success:#16a34a;--success-light:#f0fdf4;--warning:#d97706;--danger:#dc2626;--bg:#f1f5f9;--card:#fff;--text:#0f172a;--text-secondary:#475569;--text-muted:#94a3b8;--border:#e2e8f0;--radius:8px;--shadow:0 1px 3px rgba(0,0,0,0.08);--shadow-lg:0 4px 12px rgba(0,0,0,0.1);--th-bg:#f8fafc;--hover-row:#f8fafc;--total-row-bg:#f1f5f9}
 [data-theme="dark"]{--primary:#3b82f6;--primary-light:#1e3a5f;--primary-dark:#60a5fa;--success:#22c55e;--success-light:#14532d;--warning:#fbbf24;--danger:#f87171;--bg:#0f172a;--card:#1e293b;--text:#f1f5f9;--text-secondary:#cbd5e1;--text-muted:#64748b;--border:#334155;--shadow:0 1px 3px rgba(0,0,0,0.3);--shadow-lg:0 4px 12px rgba(0,0,0,0.4);--th-bg:#1e293b;--hover-row:#273549;--total-row-bg:#0f172a}
@@ -27,7 +28,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica N
 .topbar-title{font-size:14px;font-weight:600;letter-spacing:.3px}
 .menu-btn{background:none;border:none;cursor:pointer;font-size:13px;font-weight:500;padding:6px 12px;border-radius:var(--radius);display:flex;align-items:center;gap:6px;transition:background .2s;color:var(--text)}
 .menu-btn:hover{background:var(--bg)}
-.menu-dropdown{position:absolute;right:16px;top:46px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-lg);min-width:200px;display:none;overflow:hidden}
+.menu-dropdown{position:absolute;right:16px;top:46px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-lg);min-width:230px;display:none;overflow:hidden}
 .menu-dropdown.show{display:block}
 .menu-item{padding:10px 16px;font-size:13px;cursor:pointer;display:flex;align-items:center;gap:10px;color:var(--text-secondary);transition:all .15s;border-bottom:1px solid var(--border)}
 .menu-item:last-child{border-bottom:none}
@@ -88,6 +89,9 @@ tr:hover td{background:var(--hover-row)}tr:last-child td{border-bottom:none}
 .btn-outline{background:transparent;border:1px solid var(--border);color:var(--text-secondary)}.btn-outline:hover{background:var(--bg)}
 .modal-close{background:none;border:none;font-size:18px;cursor:pointer;color:var(--text-muted);line-height:1}
 .menu-item.danger{color:var(--danger)}.menu-item.danger:hover{background:#fef2f2;color:var(--danger)}[data-theme="dark"] .menu-item.danger:hover{background:#3f1f1f;color:var(--danger)}
+.menu-divider{height:1px;background:var(--border);margin:2px 0}
+.menu-autosave-info{padding:8px 16px 10px;border-bottom:1px solid var(--border);font-size:11px;color:var(--text-muted);line-height:1.6}
+.menu-autosave-folder{font-size:12px;font-weight:600;color:var(--text);word-break:break-word}
 
 .theme-btn{background:none;border:1px solid var(--border);cursor:pointer;font-size:16px;padding:5px 10px;border-radius:var(--radius);display:flex;align-items:center;justify-content:center;transition:all .2s;color:var(--text);line-height:1;height:32px;width:36px}
 .theme-btn:hover{background:var(--bg);border-color:var(--primary)}
@@ -111,6 +115,19 @@ tr:hover td{background:var(--hover-row)}tr:last-child td{border-bottom:none}
 <div class="menu-item" onclick="saveActiveTabExcel()"><span>💾</span> Save Excel Tab Aktif</div>
 <div class="menu-item" onclick="showUpload()"><span>📂</span> Upload File Baru</div>
 <div class="menu-item danger" onclick="showDeleteModal()"><span>🗑️</span> Hapus Data Bulan</div>
+<div class="menu-divider"></div>
+<div class="menu-item" onclick="saveBackupJSON()"><span>💾</span> Save Backup JSON</div>
+<div class="menu-item" onclick="document.getElementById('loadBackupInput').click()"><span>📥</span> Load Backup JSON</div>
+<div class="menu-item" style="cursor:pointer" onclick="toggleAutoSaveFromRow(event)">
+  <input type="checkbox" id="autoSaveCheckbox" onclick="event.stopPropagation()" onchange="toggleAutoSave(this.checked)" style="width:14px;height:14px;margin:0;accent-color:var(--primary)">
+  <span>Auto Save Backup JSON</span>
+</div>
+<div class="menu-autosave-info">
+  <div>Backup otomatis ke folder laptop:</div>
+  <div id="autoSaveFolderName" class="menu-autosave-folder">Belum dipilih</div>
+</div>
+<div class="menu-item" onclick="pilihFolderBackup()"><span>📁</span> Pilih Folder Backup</div>
+<input type="file" id="loadBackupInput" accept=".json,application/json" style="display:none" onchange="handleLoadBackupFile(this.files[0])">
 </div></div></div>
 <div class="main">
 <div id="upload-section" class="hidden">
@@ -156,6 +173,13 @@ db.version(1).stores({
   piutang: '++id, TanggalLaporan, NoFaktur, NamaToko, bulanKey',
   cash: '++id, TanggalLaporan, NoFaktur, NamaToko, bulanKey',
   meta: 'key'
+});
+db.version(2).stores({
+  ringkasan: '++id, TanggalLaporan, Tipe, NoFaktur, NamaToko, bulanKey',
+  piutang: '++id, TanggalLaporan, NoFaktur, NamaToko, bulanKey',
+  cash: '++id, TanggalLaporan, NoFaktur, NamaToko, bulanKey',
+  meta: 'key',
+  settings: 'key'
 });
 
 let globalData = { ringkasan: [], piutang: [], cash: [], rekap_harian: [], rekap_bulanan: [], data_bulanan: [] };
@@ -219,6 +243,85 @@ function normRow(r, tipe) {
   };
 }
 
+/* ========== Supabase Cloud Sync ==========
+ * Supaya data yang diupload di satu device otomatis muncul di device lain,
+ * setiap kali ada perubahan (upload / hapus bulan) datanya juga dikirim ke
+ * Supabase (tabel monthly_data, 1 baris per bulan berisi JSON ringkasan/
+ * piutang/cash). Saat aplikasi dibuka, ia coba tarik data terbaru dari
+ * Supabase dulu sebelum menampilkan apa-apa. Kalau lagi offline / gagal
+ * konek, aplikasi tetap jalan normal pakai data lokal (IndexedDB).
+ */
+const SUPABASE_URL = 'https://yslahyxryftdlweufcsd.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_JOjVkKhYqnvKUjCS_TfFAw_jPIpZwHc';
+let supabaseClient = null;
+try {
+  if (typeof supabase !== 'undefined' && SUPABASE_URL && SUPABASE_ANON_KEY) {
+    supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  }
+} catch (e) { console.warn('Supabase gagal diinisialisasi:', e); }
+
+/** Kirim data 1 bulan (dibaca ulang dari IndexedDB) ke Supabase. */
+async function pushBulanToCloud(bk) {
+  if (!supabaseClient || !bk) return;
+  try {
+    const [ring, piu, cas] = await Promise.all([
+      db.ringkasan.where('bulanKey').equals(bk).toArray(),
+      db.piutang.where('bulanKey').equals(bk).toArray(),
+      db.cash.where('bulanKey').equals(bk).toArray()
+    ]);
+    const { error } = await supabaseClient.from('monthly_data').upsert({
+      bulan_key: bk,
+      ringkasan: ring,
+      piutang: piu,
+      cash: cas,
+      updated_at: new Date().toISOString()
+    });
+    if (error) console.warn('Gagal sinkron bulan ' + bk + ' ke cloud:', error);
+  } catch (e) {
+    console.warn('Gagal sinkron bulan ' + bk + ' ke cloud (mungkin offline):', e);
+  }
+}
+
+/** Kirim beberapa bulan sekaligus ke Supabase. */
+async function pushBulanKeysToCloud(bulanKeys) {
+  if (!supabaseClient) return;
+  for (const bk of bulanKeys) {
+    await pushBulanToCloud(bk);
+  }
+}
+
+/** Hapus data 1 bulan dari Supabase. */
+async function deleteBulanFromCloud(bk) {
+  if (!supabaseClient || !bk) return;
+  try {
+    const { error } = await supabaseClient.from('monthly_data').delete().eq('bulan_key', bk);
+    if (error) console.warn('Gagal hapus bulan ' + bk + ' dari cloud:', error);
+  } catch (e) {
+    console.warn('Gagal hapus bulan ' + bk + ' dari cloud (mungkin offline):', e);
+  }
+}
+
+/**
+ * Tarik SEMUA bulan dari Supabase lalu gabungkan ke database lokal
+ * (IndexedDB) memakai bulkPutDetails yang sudah ada, supaya bulan yang
+ * belum pernah ada di device ini langsung muncul.
+ */
+async function pullAllFromCloudAndMerge() {
+  if (!supabaseClient) return false;
+  try {
+    const { data, error } = await supabaseClient.from('monthly_data').select('*');
+    if (error) throw error;
+    if (!data || !data.length) return false;
+    for (const row of data) {
+      await bulkPutDetails(row.ringkasan || [], row.piutang || [], row.cash || [], { skipCloudPush: true });
+    }
+    return true;
+  } catch (e) {
+    console.warn('Gagal tarik data dari cloud (mungkin lagi offline):', e);
+    return false;
+  }
+}
+
 async function clearAllTables() {
   await db.ringkasan.clear();
   await db.piutang.clear();
@@ -240,7 +343,8 @@ function collectBulanKeys(rows) {
  * Upload digabung per bulan (bukan ganti semua).
  * Hanya bulan yang ada di file baru yang diganti; bulan lain tetap.
  */
-async function bulkPutDetails(ringkasan, piutang, cash) {
+async function bulkPutDetails(ringkasan, piutang, cash, opts) {
+  opts = opts || {};
   const bulanKeys = new Set([
     ...collectBulanKeys(ringkasan),
     ...collectBulanKeys(piutang),
@@ -273,6 +377,13 @@ async function bulkPutDetails(ringkasan, piutang, cash) {
       await db.cash.bulkAdd(cash.map(r => normRow(r, 'Cash Dropping')));
     }
   });
+
+  // Sinkron ke cloud (Supabase) supaya device lain ikut ter-update.
+  // opts.skipCloudPush dipakai saat data ini justru BARU SAJA ditarik dari
+  // cloud, supaya tidak kirim balik data yang sama terus-menerus.
+  if (!opts.skipCloudPush) {
+    await pushBulanKeysToCloud(bulanKeys);
+  }
 }
 
 async function saveMeta() {
@@ -291,6 +402,225 @@ async function saveMeta() {
 
 async function loadMeta() {
   return db.meta.get('summary');
+}
+
+/* ========== Backup JSON (Save / Load / Auto Save ke folder laptop) ========== */
+
+/** Kumpulkan seluruh data (tabel + rekap) menjadi satu objek backup. */
+async function buildBackupPayload() {
+  const [ringkasan, piutang, cash, meta] = await Promise.all([
+    db.ringkasan.toArray(),
+    db.piutang.toArray(),
+    db.cash.toArray(),
+    loadMeta()
+  ]);
+  return {
+    app: 'UangMasukDB_v2',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    data: { ringkasan, piutang, cash },
+    meta: meta || null
+  };
+}
+
+function backupFileName() {
+  const d = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  return `backup-uangmasuk-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.json`;
+}
+
+/** Simpan backup sebagai file JSON yang diunduh oleh browser. */
+async function saveBackupJSON() {
+  toggleMenu();
+  try {
+    const payload = await buildBackupPayload();
+    const json = JSON.stringify(payload);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = backupFileName();
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  } catch (err) {
+    console.error('Gagal membuat backup JSON:', err);
+    alert('Gagal membuat backup JSON: ' + (err.message || err));
+  }
+}
+
+/** Tulis ulang seluruh isi DB dari payload backup yang sudah divalidasi. */
+async function restoreFromBackupPayload(payload) {
+  const ringkasan = (payload.data && payload.data.ringkasan) || [];
+  const piutang = (payload.data && payload.data.piutang) || [];
+  const cash = (payload.data && payload.data.cash) || [];
+
+  await db.transaction('rw', db.ringkasan, db.piutang, db.cash, db.meta, async () => {
+    await clearAllTables();
+    if (ringkasan.length) await db.ringkasan.bulkAdd(ringkasan.map(r => normRow(r, r.Tipe)));
+    if (piutang.length) await db.piutang.bulkAdd(piutang.map(r => normRow(r, 'Piutang Tempo')));
+    if (cash.length) await db.cash.bulkAdd(cash.map(r => normRow(r, 'Cash Dropping')));
+  });
+
+  const allRing = await db.ringkasan.toArray();
+  rebuildRekapFromList(allRing.map(r => normRow(r)));
+  globalData.ringkasan = [];
+  globalData.piutang = [];
+  globalData.cash = [];
+  await saveMeta();
+  invalidateFilterCache();
+  filteredData = { ringkasan: [], piutang: [], cash: [] };
+  initFilters();
+  await applyFilters();
+  renderCards();
+  const c = await db.ringkasan.count();
+  document.getElementById('resultCount').textContent = c + ' faktur';
+}
+
+/** Trigger dari klik menu "Load Backup JSON": tutup menu, buka file picker. */
+function handleLoadBackupFile(file) {
+  toggleMenu();
+  if (!file) return;
+  loadBackupJSON(file);
+  // reset input agar file yang sama bisa dipilih ulang di kemudian hari
+  const input = document.getElementById('loadBackupInput');
+  if (input) input.value = '';
+}
+
+/** Baca file backup JSON yang dipilih user lalu pulihkan ke database. */
+async function loadBackupJSON(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const payload = JSON.parse(text);
+    if (!payload || !payload.data || !Array.isArray(payload.data.ringkasan)) {
+      alert('File backup tidak valid atau bukan format backup aplikasi ini.');
+      return;
+    }
+    if (!confirm('Memuat backup ini akan MENGGANTI seluruh data yang tersimpan saat ini. Lanjutkan?')) return;
+    await restoreFromBackupPayload(payload);
+    alert('Backup berhasil dimuat.');
+    autoSaveIfEnabled();
+  } catch (err) {
+    console.error('Gagal memuat backup JSON:', err);
+    alert('Gagal memuat backup JSON: ' + (err.message || err));
+  }
+}
+
+/** Ambil pengaturan auto save dari IndexedDB. */
+async function getAutoSaveSettings() {
+  const s = await db.settings.get('autoSaveBackup');
+  return s || { key: 'autoSaveBackup', enabled: false, dirHandle: null, folderName: '' };
+}
+
+async function setAutoSaveSettings(patch) {
+  const cur = await getAutoSaveSettings();
+  const next = { ...cur, ...patch, key: 'autoSaveBackup' };
+  await db.settings.put(next);
+  return next;
+}
+
+/** Perbarui tampilan checkbox + nama folder di dropdown menu. */
+function renderAutoSaveUI(settings) {
+  const cb = document.getElementById('autoSaveCheckbox');
+  const nameEl = document.getElementById('autoSaveFolderName');
+  if (cb) cb.checked = !!settings.enabled;
+  if (nameEl) nameEl.textContent = settings.folderName ? settings.folderName : 'Belum dipilih';
+}
+
+function supportsFolderBackup() {
+  return typeof window.showDirectoryPicker === 'function';
+}
+
+/** Klik baris "Auto Save Backup JSON" (di luar checkbox) juga toggle checkbox. */
+function toggleAutoSaveFromRow(e) {
+  const cb = document.getElementById('autoSaveCheckbox');
+  if (!cb) return;
+  cb.checked = !cb.checked;
+  toggleAutoSave(cb.checked);
+}
+
+/** User klik "Pilih Folder Backup": minta izin akses folder di laptop. */
+async function pilihFolderBackup() {
+  if (!supportsFolderBackup()) {
+    alert('Browser ini tidak mendukung pemilihan folder backup otomatis (fitur File System Access). Gunakan "Save Backup JSON" secara manual, atau buka aplikasi ini di Chrome/Edge versi desktop terbaru.');
+    return;
+  }
+  try {
+    const dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    const perm = await dirHandle.requestPermission({ mode: 'readwrite' });
+    if (perm !== 'granted') {
+      alert('Izin akses folder ditolak.');
+      return;
+    }
+    const settings = await setAutoSaveSettings({ dirHandle, folderName: dirHandle.name, enabled: true });
+    renderAutoSaveUI(settings);
+    await autoSaveIfEnabled();
+    alert('Folder backup dipilih: ' + dirHandle.name + '. Auto save telah diaktifkan.');
+  } catch (err) {
+    if (err && err.name === 'AbortError') return; // user membatalkan dialog
+    console.error('Gagal memilih folder backup:', err);
+    alert('Gagal memilih folder backup: ' + (err.message || err));
+  }
+}
+
+/** Checkbox "Auto Save Backup JSON" diubah user. */
+async function toggleAutoSave(checked) {
+  if (checked) {
+    const settings = await getAutoSaveSettings();
+    if (!settings.dirHandle) {
+      // belum ada folder terpilih -> minta pilih folder dulu
+      const cb = document.getElementById('autoSaveCheckbox');
+      if (cb) cb.checked = false;
+      await pilihFolderBackup();
+      return;
+    }
+    const perm = await settings.dirHandle.requestPermission({ mode: 'readwrite' });
+    if (perm !== 'granted') {
+      alert('Izin akses folder ditolak. Auto save tidak diaktifkan.');
+      const cb = document.getElementById('autoSaveCheckbox');
+      if (cb) cb.checked = false;
+      return;
+    }
+    const next = await setAutoSaveSettings({ enabled: true });
+    renderAutoSaveUI(next);
+    await autoSaveIfEnabled();
+  } else {
+    const next = await setAutoSaveSettings({ enabled: false });
+    renderAutoSaveUI(next);
+  }
+}
+
+/** Tulis backup ke folder laptop yang dipilih, jika auto save aktif. Dipanggil tiap kali data berubah. */
+async function autoSaveIfEnabled() {
+  try {
+    const settings = await getAutoSaveSettings();
+    if (!settings.enabled || !settings.dirHandle) return;
+    let perm = await settings.dirHandle.queryPermission({ mode: 'readwrite' });
+    if (perm !== 'granted') {
+      // tidak bisa requestPermission tanpa interaksi user; lewati diam-diam
+      return;
+    }
+    const payload = await buildBackupPayload();
+    const json = JSON.stringify(payload);
+    const fileHandle = await settings.dirHandle.getFileHandle('backup-uangmasuk.json', { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(json);
+    await writable.close();
+  } catch (err) {
+    console.warn('Auto save backup gagal:', err);
+  }
+}
+
+/** Pulihkan status auto save (checkbox + nama folder) saat aplikasi dibuka. */
+async function initAutoSaveUI() {
+  try {
+    const settings = await getAutoSaveSettings();
+    renderAutoSaveUI(settings);
+  } catch (e) {
+    console.warn('Gagal memuat pengaturan auto save:', e);
+  }
 }
 
 /* rebuild rekap from in-memory ringkasan list (used after parse / delete) */
@@ -630,6 +960,7 @@ async function applyParsedData(ringkasan, piutang, cash) {
   initFilters();
   await applyFilters();
   renderCards();
+  autoSaveIfEnabled();
 }
 
 /* fallback main-thread parse (same logic as worker) - kept minimal via calling shared path */
@@ -1357,10 +1688,12 @@ async function confirmDeleteBulan() {
     globalData.data_bulanan = (globalData.data_bulanan || []).filter(r => r.Bulan !== bulan);
 
     await saveMeta();
+    await deleteBulanFromCloud(bulanKey);
     closeDeleteModal();
     initFilters();
     await applyFilters();
     renderCards();
+    autoSaveIfEnabled();
     alert('Data bulan "' + bulan + '" berhasil dihapus.');
   } catch (err) {
     console.error('Gagal menghapus bulan:', err);
@@ -1396,29 +1729,45 @@ async function boot() {
     if (e.target === this) closeDeleteModal();
   });
   try {
-    const meta = await loadMeta();
-    const count = await db.ringkasan.count();
-    if (meta && count > 0) {
-      globalData.rekap_harian = meta.rekap_harian || [];
-      globalData.rekap_bulanan = meta.rekap_bulanan || [];
-      globalData.data_bulanan = meta.data_bulanan || [];
-      globalData.ringkasan = [];
-      globalData.piutang = [];
-      globalData.cash = [];
-    } else if (typeof EMBEDDED_DATA !== 'undefined' && EMBEDDED_DATA.ringkasan && EMBEDDED_DATA.ringkasan.length) {
-      // migrate embedded → Dexie once
+    // Tarik data terbaru dari cloud (Supabase) dulu, supaya bulan-bulan yang
+    // diupload dari device lain langsung muncul di device ini juga. Kalau
+    // offline / gagal konek, ini cuma di-skip dan lanjut pakai data lokal.
+    await pullAllFromCloudAndMerge();
+
+    // Selalu gabungkan data bawaan (EMBEDDED_DATA) file ini ke database lokal
+    // di browser. bulkPutDetails() hanya mengganti bulan yang memang ada di
+    // EMBEDDED_DATA; bulan lain yang sudah tersimpan sebelumnya (mis. dari
+    // upload Excel di sesi lalu) TIDAK dihapus. Ini memastikan bulan-bulan
+    // yang sudah pernah masuk tetap terakumulasi, bukan tertimpa/hilang
+    // hanya karena database browser sebelumnya sudah pernah terisi.
+    if (typeof EMBEDDED_DATA !== 'undefined' && EMBEDDED_DATA.ringkasan && EMBEDDED_DATA.ringkasan.length) {
       const ring = EMBEDDED_DATA.ringkasan || [];
       const piu = EMBEDDED_DATA.piutang || [];
       const cas = EMBEDDED_DATA.cash || [];
-      rebuildRekapFromList(ring);
       await bulkPutDetails(ring, piu, cas);
-      await saveMeta();
-      globalData.ringkasan = [];
-      globalData.piutang = [];
-      globalData.cash = [];
-      // free embedded reference if possible
+      // Bebaskan referensi embedded dari memori setelah tersimpan ke DB.
       try { EMBEDDED_DATA.ringkasan = []; EMBEDDED_DATA.piutang = []; EMBEDDED_DATA.cash = []; } catch(e) {}
     }
+
+    // Bangun ulang rekap (Rekap Harian/Bulanan & Data Bulanan) dari SELURUH
+    // data yang sekarang ada di database, bukan hanya dari EMBEDDED_DATA
+    // ataupun dari cache meta lama. Dengan begini semua bulan yang pernah
+    // diupload akan selalu muncul dan bisa dibandingkan bulan demi bulan.
+    const allRing = await db.ringkasan.toArray();
+    if (allRing.length) {
+      rebuildRekapFromList(allRing.map(r => normRow(r)));
+      await saveMeta();
+    } else {
+      const meta = await loadMeta();
+      if (meta) {
+        globalData.rekap_harian = meta.rekap_harian || [];
+        globalData.rekap_bulanan = meta.rekap_bulanan || [];
+        globalData.data_bulanan = meta.data_bulanan || [];
+      }
+    }
+    globalData.ringkasan = [];
+    globalData.piutang = [];
+    globalData.cash = [];
   } catch (e) {
     console.warn('Boot IDB error', e);
     if (typeof EMBEDDED_DATA !== 'undefined') {
@@ -1430,6 +1779,7 @@ async function boot() {
   renderCards();
   const c = await db.ringkasan.count();
   document.getElementById('resultCount').textContent = c + ' faktur';
+  await initAutoSaveUI();
 }
 
 boot();
