@@ -41,7 +41,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica N
 .filter-box select{padding:8px 28px 8px 12px;border:1px solid var(--border);border-radius:var(--radius);font-size:13px;background:var(--card);color:var(--text);outline:none;cursor:pointer;appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center}
 .info-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:20px;background:var(--primary-light);color:var(--primary);font-size:11px;font-weight:500}
 .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:14px}
-@media(max-width:768px){.cards{grid-template-columns:1fr}}
+@media(max-width:900px){.cards{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:480px){.cards{grid-template-columns:1fr}}
 .card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;box-shadow:var(--shadow);transition:box-shadow .2s}
 .card:hover{box-shadow:var(--shadow-lg)}
 .card-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:6px}
@@ -327,12 +328,15 @@ function rebuildRekapFromList(ringkasan) {
   const dbMap = new Map();
   ringkasan.forEach(r => {
     const tgl = r['Tanggal Laporan'] || r.TanggalLaporan || '';
-    const parts = tgl.split('/');
-    if (parts.length !== 3) return;
-    const [d, m, y] = parts;
-    const bk = y + '-' + m;
+    // Pakai parser tanggal yang sama & lebih toleran dengan yang dipakai
+    // untuk rekap harian & dropdown filter bulan (bulanKeyFromTgl), supaya
+    // bulan-bulan dengan format tanggal berbeda tidak hilang dari rekap ini.
+    const bk = bulanKeyFromTgl(tgl);
+    if (!bk) return;
+    const [y, m] = bk.split('-');
     const nb = new Date(+y, +m - 1, 1).toLocaleDateString('id-ID', { month: 'long', year: 'numeric' });
-    if (!dbMap.has(bk)) dbMap.set(bk, { Bulan: nb, Periode: '01/' + m + '/' + y + ' s/d 31/' + m + '/' + y, 'Total Piutang': 0, 'Total Cash': 0, 'Total Uang Masuk': 0, 'Jumlah Faktur': 0, 'Jumlah Hari': new Set() });
+    const daysInMonth = new Date(+y, +m, 0).getDate();
+    if (!dbMap.has(bk)) dbMap.set(bk, { Bulan: nb, Periode: '01/' + m + '/' + y + ' s/d ' + daysInMonth + '/' + m + '/' + y, 'Total Piutang': 0, 'Total Cash': 0, 'Total Uang Masuk': 0, 'Jumlah Faktur': 0, 'Jumlah Hari': new Set(), __bulanKey: bk });
     const row = dbMap.get(bk);
     row['Jumlah Hari'].add(tgl);
     row['Jumlah Faktur']++;
@@ -340,7 +344,11 @@ function rebuildRekapFromList(ringkasan) {
     if (r.Tipe === 'Piutang Tempo') row['Total Piutang'] += r['Total Pembayaran'] || 0;
     else row['Total Cash'] += r['Total Pembayaran'] || 0;
   });
-  globalData.data_bulanan = Array.from(dbMap.values()).map(v => ({ ...v, 'Jumlah Hari': v['Jumlah Hari'].size })).sort((a, b) => a.Bulan.localeCompare(b.Bulan));
+  // Urutkan berdasarkan kunci tahun-bulan (kronologis), bukan nama bulan
+  // (nama bulan diurutkan alfabetis akan salah, mis. "Agustus" < "April").
+  globalData.data_bulanan = Array.from(dbMap.values())
+    .sort((a, b) => a.__bulanKey.localeCompare(b.__bulanKey))
+    .map(v => { const { __bulanKey, ...rest } = v; return { ...rest, 'Jumlah Hari': v['Jumlah Hari'].size }; });
 }
 
 function rebuildRekap() {
@@ -982,7 +990,11 @@ function renderTable(tableId, data, columns, isNumRight, showTotal) {
   const tbody = table.querySelector('tbody');
   const scrollEl = table.closest('.table-scroll');
 
-  thead.innerHTML = '<tr>' + columns.map(c => '<th>' + c + '</th>').join('');
+  const numCols = ['Total Pembayaran','Tagihan','Nominal Faktur','Tagihan/Nominal','Minyak Cash','Minyak Transfer','Rupa-Rupa Cash','Rupa-Rupa Transfer','Total Piutang','Total Cash','Total Uang Masuk','Jumlah Faktur','Jumlah Hari'];
+  thead.innerHTML = '<tr>' + columns.map(c => {
+    const align = (isNumRight && numCols.includes(c)) ? ' class="num"' : '';
+    return '<th' + align + '>' + c + '</th>';
+  }).join('');
 
   const previous = virtState[tableId];
   if (previous && previous._raf) cancelAnimationFrame(previous._raf);
@@ -1227,16 +1239,37 @@ async function saveActiveTabExcel() {
 }
 
 function initFilters() {
-  const bulanSet = new Set();
+  const bulanMap = new Map(); // nama bulan -> kunci tahun-bulan (untuk urut kronologis)
   (globalData.rekap_harian || []).forEach(r => {
     const nama = getBulanName(r['Tanggal Laporan']);
-    if (nama) bulanSet.add(nama);
+    if (nama) bulanMap.set(nama, bulanKeyFromTgl(r['Tanggal Laporan']));
   });
   // also from data_bulanan
-  (globalData.data_bulanan || []).forEach(r => { if (r.Bulan) bulanSet.add(r.Bulan); });
+  (globalData.data_bulanan || []).forEach(r => {
+    if (r.Bulan) bulanMap.set(r.Bulan, bulanMap.get(r.Bulan) || bulanKeyFromMonthName(r.Bulan));
+  });
+
+  // Urutkan bulan secara kronologis (terbaru di atas), bukan alfabetis,
+  // karena nama bulan Indonesia (Agustus, April, ...) tidak urut alfabetis
+  // sama dengan urutan kalender.
+  const sortedBulan = Array.from(bulanMap.entries())
+    .sort((a, b) => (b[1] || '').localeCompare(a[1] || ''))
+    .map(([nama]) => nama);
+
   const sel = document.getElementById('bulanFilter');
   sel.innerHTML = '<option value="">Semua Bulan</option>';
-  Array.from(bulanSet).sort().forEach(b => { sel.innerHTML += '<option value="' + b + '">' + b + '</option>'; });
+  sortedBulan.forEach(b => { sel.innerHTML += '<option value="' + b + '">' + b + '</option>'; });
+
+  // Setiap kali halaman dibuka, filter default ke bulan terkini (bulan
+  // berjalan saat ini) jika datanya tersedia; kalau tidak ada, pakai bulan
+  // dengan data terbaru; kalau sama sekali tidak ada data, biarkan "Semua Bulan".
+  const now = new Date();
+  const currentBulanName = now.toLocaleDateString('id-ID', { month: 'long', year: 'numeric' });
+  if (bulanMap.has(currentBulanName)) {
+    sel.value = currentBulanName;
+  } else if (sortedBulan.length) {
+    sel.value = sortedBulan[0]; // bulan dengan data terbaru
+  }
 }
 
 /* ========== Hapus Data Bulan ========== */
